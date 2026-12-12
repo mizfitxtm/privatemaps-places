@@ -22,14 +22,17 @@ STATES = {
 }
 
 SCHEMA = """
-CREATE TABLE places(id INTEGER PRIMARY KEY, name TEXT, category TEXT, address TEXT, lat REAL, lon REAL);
+CREATE TABLE places(id INTEGER PRIMARY KEY, name TEXT, category TEXT, address TEXT, lat REAL, lon REAL,
+                    phone TEXT, website TEXT);
 CREATE VIRTUAL TABLE places_fts USING fts4(content="places", name, category, address);
+PRAGMA user_version = 2;
 """
+# Bump with the app's PrivatePlaces.SCHEMA when the columns change; older files get re-downloaded.
 
 
 def extract_us(out_dir, release):
     """Pull US places once into a local parquet file (the slow, network part)."""
-    us = out_dir / f"us-places-{release}.parquet"
+    us = out_dir / f"us-places-{release}-v2.parquet"
     if us.exists():
         return us
     c = duckdb.connect()
@@ -40,7 +43,8 @@ def extract_us(out_dir, release):
                coalesce(replace(basic_category, '_', ' '), replace(taxonomy."primary", '_', ' ')) AS category,
                concat_ws(', ', addresses[1].freeform, addresses[1].locality) AS address,
                regexp_replace(upper(addresses[1].region), '^US-', '') AS region,
-               (bbox.ymin + bbox.ymax) / 2 AS lat, (bbox.xmin + bbox.xmax) / 2 AS lon
+               (bbox.ymin + bbox.ymax) / 2 AS lat, (bbox.xmin + bbox.xmax) / 2 AS lon,
+               phones[1] AS phone, websites[1] AS website
         FROM read_parquet('s3://overturemaps-us-west-2/release/{release}/theme=places/type=place/*',
                           hive_partitioning=1)
         WHERE bbox.xmin BETWEEN -180 AND -64 AND bbox.ymin BETWEEN 17 AND 72
@@ -51,13 +55,14 @@ def extract_us(out_dir, release):
 
 
 def build_state(us, code, name, out_dir):
-    rows = duckdb.sql(f"SELECT name, category, address, lat::DOUBLE, lon::DOUBLE FROM '{us}' WHERE region = '{code}'").fetchall()
-    db = out_dir / f"{name}.db"
+    rows = duckdb.sql(f"SELECT name, category, address, lat::DOUBLE, lon::DOUBLE, phone, website "
+                      f"FROM '{us}' WHERE region = '{code}'").fetchall()
+    db = out_dir / f"{name.replace(' ', '_')}.db"  # GitHub release assets turn spaces into dots
     tmp = db.with_suffix(".tmp")
     tmp.unlink(missing_ok=True)
     con = sqlite3.connect(tmp)
     con.executescript(SCHEMA)
-    con.executemany("INSERT INTO places(name, category, address, lat, lon) VALUES (?,?,?,?,?)", rows)
+    con.executemany("INSERT INTO places(name, category, address, lat, lon, phone, website) VALUES (?,?,?,?,?,?,?)", rows)
     con.execute("INSERT INTO places_fts(places_fts) VALUES ('rebuild')")
     con.execute("INSERT INTO places_fts(places_fts) VALUES ('optimize')")
     con.commit()
@@ -70,13 +75,15 @@ def build_state(us, code, name, out_dir):
 def self_test(out_dir):
     us = out_dir / "_selftest.parquet"
     duckdb.sql(f"COPY (SELECT 'Joe''s Diner' AS name, 'restaurant' AS category, '1 Main St, Town' AS address, "
-               f"'ZZ' AS region, 40.0 AS lat, -80.0 AS lon) TO '{us}' (FORMAT parquet)")
+               f"'ZZ' AS region, 40.0 AS lat, -80.0 AS lon, '+1 555 0100' AS phone, 'https://joes.example' AS website) "
+               f"TO '{us}' (FORMAT parquet)")
     assert build_state(us, "ZZ", "_selftest", out_dir) == 1
-    con = sqlite3.connect(out_dir / "_selftest.db")
-    hit = con.execute("SELECT p.name FROM places_fts f JOIN places p ON p.id = f.docid "
+    con = sqlite3.connect(out_dir / "_selftest.db")  # no spaces in the test name
+    hit = con.execute("SELECT p.name, p.phone FROM places_fts f JOIN places p ON p.id = f.docid "
                       "WHERE places_fts MATCH 'diner*'").fetchall()
+    version = con.execute("PRAGMA user_version").fetchone()[0]
     con.close()
-    assert hit == [("Joe's Diner",)], hit
+    assert hit == [("Joe's Diner", "+1 555 0100")] and version == 2, (hit, version)
     us.unlink(); (out_dir / "_selftest.db").unlink()
 
 
