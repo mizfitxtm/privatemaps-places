@@ -1,0 +1,46 @@
+# Monthly: if Overture has a newer release than ours, rebuild every state file and publish it.
+# The app downloads from releases/latest, so a new release is picked up without an app update.
+name: Refresh data
+on:
+  schedule:
+    - cron: "0 6 20 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find the newest Overture release
+        id: rel
+        run: |
+          rel=$(aws s3 ls --no-sign-request s3://overturemaps-us-west-2/release/ | awk '{print $2}' | tr -d / | sort | tail -1)
+          echo "release=$rel" >> "$GITHUB_OUTPUT"
+          if gh release view "places-$rel" >/dev/null 2>&1; then echo "skip=true" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Free disk space
+        if: steps.rel.outputs.skip != 'true'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+
+      - name: Build
+        if: steps.rel.outputs.skip != 'true'
+        run: |
+          pip install duckdb
+          python build_places_index.py out "${{ steps.rel.outputs.release }}"
+          rm out/*.parquet
+          python build_addresses_index.py out "${{ steps.rel.outputs.release }}"
+          rm out/*.parquet
+
+      - name: Publish
+        if: steps.rel.outputs.skip != 'true'
+        run: |
+          gh release create "places-${{ steps.rel.outputs.release }}" out/*.db \
+            --title "Overture ${{ steps.rel.outputs.release }}" \
+            --notes "Business listings and house numbers per US state, built from Overture Maps release ${{ steps.rel.outputs.release }}."
